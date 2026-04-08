@@ -26,12 +26,7 @@ class EmployeeBase(BaseModel):
     statut_marital: Optional[str] = "Célibataire"
     departement_origine: Optional[str] = None
     chef_lieu_origine: Optional[str] = None
-    nombre_conjoints: Optional[int] = 0
-    enfants_8_10: Optional[int] = 0
-    enfants_11_21: Optional[int] = 0
     mot_de_passe_pdf: Optional[str] = None
-    inclure_conjoint: Optional[bool] = False
-    distance_km: Optional[float] = 0.0
     etablissement_id: Optional[int] = None
 
 class EtablissementBase(BaseModel):

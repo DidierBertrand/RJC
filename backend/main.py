@@ -1,4 +1,4 @@
-from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, Body, Request
+from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, Body, Request, BackgroundTasks, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 import os
@@ -18,13 +18,12 @@ import fitz # PyMuPDF
 import qrcode
 import tempfile
 from docx2pdf import convert
-from .processor import PDFProcessor
-from .services.dropbox import DropboxGateway
-from .services.whatsapp import WhatsAppGateway
-from .database import SessionLocal, engine, Base
-from . import models, schemas
-from .schemas import Employee, EmployeeCreate, EmployeeUpdate
-from .vacation_engine import calculate_vacation_bonus, calculate_bonus_for_employee_data
+from processor import PDFProcessor
+from services.dropbox import DropboxGateway
+from services.whatsapp import WhatsAppGateway
+from database import SessionLocal, engine, Base
+import models, schemas
+from schemas import Employee, EmployeeCreate, EmployeeUpdate
 
 app = FastAPI(title="Sage 100 PDF Splitter API")
 
@@ -58,6 +57,27 @@ def get_db():
 processor = PDFProcessor(CONFIG_PATH)
 dropbox_gateway = DropboxGateway()
 
+# Global state for processing progress
+processing_jobs = {}
+
+def run_splitting_task(job_id: str, file_path: str):
+    def progress_callback(current, total, message):
+        processing_jobs[job_id]["current"] = current
+        processing_jobs[job_id]["total"] = total
+        processing_jobs[job_id]["message"] = message
+        processing_jobs[job_id]["percentage"] = int((current / total) * 100)
+
+    try:
+        processing_jobs[job_id]["status"] = "running"
+        results = processor.process_pdf(file_path, OUTPUT_DIR, callback=progress_callback)
+        processing_jobs[job_id]["status"] = "completed"
+        processing_jobs[job_id]["results"] = results
+    except Exception as e:
+        processing_jobs[job_id]["status"] = "error"
+        processing_jobs[job_id]["error"] = str(e)
+        import traceback
+        traceback.print_exc()
+
 # --- PDF Processing & Calibration Endpoints ---
 
 @app.get("/config")
@@ -88,8 +108,8 @@ async def render_specimen(file: UploadFile = File(...)):
             raise HTTPException(status_code=400, detail="PDF vide")
         
         page = doc[0]
-        # Higher resolution for better calibration (2x zoom)
-        pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))
+        # Standard resolution (1x zoom) for calibration
+        pix = page.get_pixmap(matrix=fitz.Matrix(1, 1))
         img_bytes = pix.tobytes("png")
         base64_img = base64.b64encode(img_bytes).decode('utf-8')
         doc.close()
@@ -99,7 +119,7 @@ async def render_specimen(file: UploadFile = File(...)):
         raise HTTPException(status_code=500, detail=f"Erreur de rendu: {str(e)}")
 
 @app.post("/extract-test")
-async def extract_test(file: UploadFile = File(...), coords: str = Body(...)):
+async def extract_test(file: UploadFile = File(...), coords: str = Form(...)):
     try:
         coords_dict = json.loads(coords)
         content = await file.read()
@@ -119,30 +139,110 @@ async def extract_test(file: UploadFile = File(...), coords: str = Body(...)):
                 results[key] = processor.extract_text_from_zone(page, zone)
             else:
                 results[key] = "Non défini"
-                
+        
+        # Simulate Filename
+        mat = "".join(c for c in results.get('matricule', '') if c.isalnum()) or "INCONNU"
+        nom = "".join(c for c in results.get('nom', '') if c.isalnum() or c == ' ').strip().replace(' ', '_') or "INCONNU"
+        etab = "".join(c for c in results.get('etablissement', '') if c.isalnum() or c == ' ').strip().replace(' ', '_') or "E"
+        
+        # Date logic simulation
+        date_str = results.get('date', 'Inconnu')
+        date_parts = date_str.replace('/', ' ').split()
+        mois, annee = "Inconnu", "Inconnu"
+        if len(date_parts) >= 3:
+            mois, annee = date_parts[1], date_parts[2]
+        elif len(date_parts) == 2:
+            mois, annee = date_parts[0], date_parts[1]
+        
+        simulated_filename = f"{etab}_{mat}_{nom}_{mois}_{annee}.pdf"
+        
         doc.close()
-        return results
+        return {
+            "fields": results,
+            "filename": simulated_filename
+        }
     except Exception as e:
         import traceback
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Erreur d'extraction: {str(e)}")
 
 @app.post("/process")
-async def process_pdf(file: UploadFile = File(...)):
+async def process_pdf(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
     # Save the file temporarily
     file_path = os.path.join(UPLOAD_DIR, file.filename)
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
-    try:
-        # Process the PDF using the PDFProcessor
-        results = processor.process_pdf(file_path, OUTPUT_DIR)
-        return {"files": results}
-    except Exception as e:
-        print(f"Error processing PDF: {e}")
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+    job_id = f"job_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    processing_jobs[job_id] = {
+        "status": "pending",
+        "current": 0,
+        "total": 0,
+        "percentage": 0,
+        "message": "En attente...",
+        "filename": file.filename
+    }
+
+    background_tasks.add_task(run_splitting_task, job_id, file_path)
+    return {"job_id": job_id}
+
+@app.get("/process/status/{job_id}")
+async def get_process_status(job_id: str):
+    if job_id not in processing_jobs:
+        raise HTTPException(status_code=404, detail="Job non trouvé")
+    return processing_jobs[job_id]
+
+async def upload_job_to_dropbox_task(job_id: str):
+    if job_id not in processing_jobs or "results" not in processing_jobs[job_id]:
+        return
+    
+    results = processing_jobs[job_id]["results"]
+    total = len(results)
+    
+    processing_jobs[job_id]["status"] = "running" # Set back to running for progress tracking
+    
+    for i, file_info in enumerate(results):
+        local_path = file_info["path"]
+        # Use filename as fallback key for Document update
+        filename = file_info["filename"]
+        
+        # Determine dropbox path if not in file_info
+        # Note: In processor.py, it should be in the results now
+        dropbox_path = file_info.get("dropbox_path")
+        if not dropbox_path:
+            mois = file_info.get("mois", "Inconnu")
+            etab = file_info.get("etablissement", "Inconnu").strip().replace(' ', '_')
+            dropbox_path = f"/RJC/{mois}/{etab}/Bulletin Paie/{filename}"
+
+        processing_jobs[job_id]["message"] = f"Cloud : {filename} ({i+1}/{total})"
+        processing_jobs[job_id]["current"] = i + 1
+        processing_jobs[job_id]["percentage"] = int(((i + 1) / total) * 100)
+        
+        # Upload
+        upload_result = dropbox_gateway.upload_file(local_path, dropbox_path)
+        
+        if upload_result["status"] == "success":
+            share_result = dropbox_gateway.get_share_link(dropbox_path)
+            if share_result["status"] == "success":
+                # Direct SQL for speed in this context
+                try:
+                    conn = sqlite3.connect("splitter.db")
+                    cursor = conn.cursor()
+                    cursor.execute("UPDATE Document SET dropbox_path = ? WHERE nom_fichier = ?", (share_result["url"], filename))
+                    conn.commit()
+                    conn.close()
+                except Exception: pass
+
+    processing_jobs[job_id]["status"] = "completed"
+    processing_jobs[job_id]["message"] = "Traitement et Synchronisation Dropbox terminés."
+
+@app.post("/process/upload/{job_id}")
+async def trigger_dropbox_upload(job_id: str, background_tasks: BackgroundTasks):
+    if job_id not in processing_jobs:
+        raise HTTPException(status_code=404, detail="Job non trouvé")
+    
+    background_tasks.add_task(upload_job_to_dropbox_task, job_id)
+    return {"message": "Synchronisation Cloud lancée"}
 
 class StorageRequest(BaseModel):
     local_path: str
@@ -425,14 +525,6 @@ def login(data: LoginRequest, db: Session = Depends(lambda: SessionLocal())):
         "role": user.role.nom if user.role else "Visiteur"
     }
 
-# --- Vacation Bonus Module Endpoints ---
-
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
 
 @app.get("/api/employees", response_model=List[Employee])
 def get_all_employees(db: Session = Depends(get_db)):
@@ -610,293 +702,6 @@ def delete_employee(matricule: str, db: Session = Depends(get_db)):
     db.commit()
     return
 
-@app.get("/api/vacation/calculate/{matricule}")
-def calculate_vacation(matricule: str, db: Session = Depends(get_db)):
-    result = calculate_vacation_bonus(matricule, db)
-    if "error" in result: # Simple error check based on dict structure
-        if result["error"] == "Employee not found":
-             raise HTTPException(status_code=404, detail="Employee not found")
-        # Other errors return as JSON with details
-    return result
-
-@app.post("/api/seed/distances")
-def seed_distances(db: Session = Depends(get_db)):
-    distances_data = [
-        ("Yaoundé", 245.0),
-        ("Bafoussam", 265.0),
-        ("Garoua", 1350.0),
-        ("Bamenda", 345.0),
-        ("Douala", 0.0) # Just in case
-    ]
-    
-    count = 0
-    for ville, dist in distances_data:
-        existing = db.query(models.Distance).filter(models.Distance.ville_destination == ville).first()
-        if not existing:
-            new_dist = models.Distance(ville_destination=ville, distance_km=dist)
-            db.add(new_dist)
-            count += 1
-            
-    db.commit()
-    return {"message": f"Seeded {count} distances"}
-
-# --- Batch Vacation Bonus Calculation ---
-from .vacation_engine import calculate_bonus_for_employee_data
-
-class EmployeeExcel(BaseModel):
-    matricule: str
-    nom: str
-    prenom: Optional[str] = ""
-    date_embauche: Optional[datetime] = None
-    categorie: Optional[str] = "1"
-    statut_marital: Optional[str] = "Célibataire"
-    nombre_conjoint: int = 0
-    inclure_conjoint: bool = False
-    departement_origine: Optional[str] = None
-    distance_km: float = 0.0
-    enfants_8_10: int = 0
-    enfants_11_21: int = 0
-
-# Global storage for the last batch result to enable export
-last_batch_results = {
-    "data": None,
-    "filename": None
-}
-
-@app.post("/api/vacation/calculate_batch")
-async def calculate_batch_vacation(file: UploadFile = File(...), db: Session = Depends(get_db)):
-    if not file.filename.endswith(('.xlsx', '.xls')):
-        raise HTTPException(status_code=400, detail="Invalid file format. Please upload an Excel file.")
-
-    try:
-        content = await file.read()
-        df = pd.read_excel(io.BytesIO(content))
-        
-        # Standardize columns for easier mapping
-        orig_cols = df.columns.tolist()
-        df.columns = [str(c).strip().lower() for c in df.columns]
-        
-        def find_col(possible_names):
-            for name in possible_names:
-                if name.lower() in df.columns:
-                    return name.lower()
-            return None
-
-        # Column Mappings based on user request and common variations
-        col_matricule = find_col(['matricule', 'id', 'matricule_agent', 'matricule agent', 'code agent'])
-        col_nom = find_col(['nom', 'nom et prenom', 'nom agent', 'noms'])
-        col_nombre_conjoint = find_col(['nombre conjoint', 'nb_conjoint', 'conjoint', 'nombre_conjoint', 'conjoints', 'nb conjoint'])
-        col_enfant_8_10 = find_col(['enfant [8-10]', 'enfant [8-11]', 'enfant_8_10', 'enfants_8_10', '[8-10]', '8-10', 'enfant [8 - 10]', 'enfants [8-10]'])
-        col_enfant_11_21 = find_col(['enfant [11-21]', 'enfant_11_21', 'enfants_11_21', '[11-21]', '11-21', 'enfant [11 - 21]', 'enfants [11-21]'])
-        col_departement = find_col(['departement', 'département', 'departement_origine', 'localite', 'localité', 'ville'])
-        col_distance = find_col(['distance', 'distance_km', 'dist', 'km'])
-
-        results_list = []
-
-        def parse_num(val, row_idx, field_name, expected_type=int):
-            if pd.isna(val) or str(val).strip() == "":
-                return None
-            try:
-                # Remove spaces and handle commas for French numbers
-                clean_val = str(val).replace('\xa0', '').replace(' ', '').replace(',', '.')
-                return expected_type(float(clean_val))
-            except (ValueError, TypeError):
-                raise HTTPException(
-                    status_code=400, 
-                    detail=f"Erreur de format à la ligne {row_idx + 2} : La valeur '{val}' pour '{field_name}' n'est pas un nombre valide. L'importation a été arrêtée."
-                )
-        
-        for index, row in df.iterrows():
-            # Strict validation for numeric fields (stops the process if invalid)
-            nb_conjoint_val = parse_num(row.get(col_nombre_conjoint), index, "Nombre Conjoint", int) if col_nombre_conjoint else None
-            distance_val = parse_num(row.get(col_distance), index, "Distance", float) if col_distance else None
-            e_8_10_val = parse_num(row.get(col_enfant_8_10), index, "Enfants 8-10", int) if col_enfant_8_10 else None
-            e_11_21_val = parse_num(row.get(col_enfant_11_21), index, "Enfants 11-21", int) if col_enfant_11_21 else None
-
-            try:
-                # We fetch employee from DB if possible to get category and hire date if missing in Excel
-                matricule_raw = row.get(col_matricule, '') if col_matricule else ""
-                matricule = str(matricule_raw).strip() if pd.notna(matricule_raw) else ""
-                
-                db_emp = db.query(models.Employe).filter(models.Employe.matricule == matricule).first()
-                
-                # Update DB with Excel data if employee exists as requested
-                if db_emp:
-                    if nb_conjoint_val is not None:
-                        db_emp.nombre_conjoints = nb_conjoint_val
-                        db_emp.inclure_conjoint = nb_conjoint_val > 0
-                    if distance_val is not None:
-                        db_emp.distance_km = distance_val
-                    if e_8_10_val is not None:
-                        db_emp.enfants_8_10 = e_8_10_val
-                    if e_11_21_val is not None:
-                        db_emp.enfants_11_21 = e_11_21_val
-                    db.commit() # Save changes to DB
-                    db.refresh(db_emp)
-
-                nb_conjoint = nb_conjoint_val if nb_conjoint_val is not None else (db_emp.nombre_conjoints if db_emp else 0)
-                dist_km = distance_val if distance_val is not None else (db_emp.distance_km if db_emp else 0.0)
-                e_8_10 = e_8_10_val if e_8_10_val is not None else (db_emp.enfants_8_10 if db_emp else 0)
-                e_11_21 = e_11_21_val if e_11_21_val is not None else (db_emp.enfants_11_21 if db_emp else 0)
-
-                # Use DB data as fallback for fields not in the "simple" excel
-                # user requested: matricule, nom, nombre conjoint, enfant [8-10], enfant[11-21], departement, distance
-                employee_data = EmployeeExcel(
-                    matricule=matricule,
-                    nom=str(row.get(col_nom, '')) if col_nom else (db_emp.nom if db_emp else "Inconnu"),
-                    date_embauche=db_emp.date_embauche if db_emp else datetime.now(), # Fallback
-                    categorie=db_emp.categorie if db_emp else "1",
-                    statut_marital=db_emp.statut_marital if db_emp else "Célibataire",
-                    nombre_conjoint=nb_conjoint,
-                    inclure_conjoint=nb_conjoint > 0,
-                    departement_origine=str(row.get(col_departement, '')) if col_departement else (db_emp.departement_origine if db_emp else None),
-                    distance_km=dist_km,
-                    enfants_8_10=e_8_10,
-                    enfants_11_21=e_11_21,
-                )
-                
-                res = calculate_bonus_for_employee_data(employee_data, db)
-                
-                if res.get('eligible'):
-                    breakdown = res['breakdown']
-                    results_list.append({
-                        "matricule": matricule,
-                        "nom": employee_data.nom,
-                        "poids_bagage": breakdown['luggage']['total_weight'],
-                        "montant_bagage": breakdown['luggage']['amount'] * 2, # Total (both ways)
-                        "montant_transport": breakdown['transport']['amount'] * 2, # Total (both ways)
-                        "montant_total": res['total_prime'],
-                        # Detailed fields for export
-                        "categorie_echelon": f"{db_emp.categorie}/{db_emp.echelon}" if db_emp else f"{employee_data.categorie}/0",
-                        "fonction": db_emp.fonction if db_emp else "Inconnu",
-                        "nb_conjoint": employee_data.nombre_conjoint,
-                        "mt16": breakdown['transport']['amount_adults'],
-                        "et8": employee_data.enfants_8_10,
-                        "mt8": breakdown['transport']['amount_8_10'],
-                        "et10": employee_data.enfants_11_21,
-                        "mt10": breakdown['transport']['amount_11_21'],
-                        "localite": employee_data.departement_origine or "N/A",
-                        "distance_km": breakdown['transport']['distance_km'],
-                        "frais_sans_bagages": (breakdown['transport']['amount_adults'] + breakdown['transport']['amount_8_10'] + breakdown['transport']['amount_11_21']) * 2,
-                        "poids_kg": breakdown['luggage']['total_weight'],
-                        "prix_par_kg": breakdown['luggage']['unit_price'],
-                        "frais_bagages": breakdown['luggage']['amount'] * 2,
-                        "frais_releve": res['total_prime'],
-                        "emargement": ""
-                    })
-                else:
-                    results_list.append({
-                        "matricule": matricule,
-                        "nom": employee_data.nom,
-                        "poids_bagage": 0,
-                        "montant_bagage": 0,
-                        "montant_transport": 0,
-                        "montant_total": 0,
-                        "note": res.get('message', 'Non éligible'),
-                        # Fill detailed fields with 0 or N/A for consistency
-                        "categorie_echelon": f"{db_emp.categorie}/{db_emp.echelon}" if db_emp else "N/A",
-                        "fonction": db_emp.fonction if db_emp else "N/A",
-                        "nb_conjoint": 0,
-                        "mt16": 0,
-                        "et8": 0,
-                        "mt8": 0,
-                        "et10": 0,
-                        "mt10": 0,
-                        "localite": "N/A",
-                        "distance_km": 0,
-                        "frais_sans_bagages": 0,
-                        "poids_kg": 0,
-                        "prix_par_kg": 0,
-                        "frais_bagages": 0,
-                        "frais_releve": 0,
-                        "emargement": ""
-                    })
-            except Exception as e:
-                print(f"Error processing row {index}: {e}")
-                results_list.append({"matricule": "Error", "nom": str(e), "montant_total": 0})
-
-        # Store results for export
-        last_batch_results["data"] = results_list
-        last_batch_results["filename"] = f"calcul_primes_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-        
-        return {
-            "message": "Calcul terminé",
-            "count": len(results_list),
-            "results": results_list[:50] # Return first 50 for preview
-        }
-
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"An error occurred: {str(e)}")
-
-@app.get("/api/vacation/export_batch")
-async def export_batch_vacation():
-    if not last_batch_results["data"]:
-        raise HTTPException(status_code=400, detail="Aucun import n'a été effectué récemment.")
-    
-    try:
-        data = last_batch_results["data"]
-        export_data = []
-        
-        for row in data:
-            # If the row has the detailed fields we just added
-            if "categorie_echelon" in row:
-                export_row = {
-                    "matricule ": row.get("matricule"),
-                    "Nom prenom": row.get("nom"),
-                    "Categorie/echellon": row.get("categorie_echelon"),
-                    "fonction": row.get("fonction"),
-                    "conjoint (Nbr de conjoint)": row.get("nb_conjoint"),
-                    "MT16": row.get("mt16"),
-                    "ET8": row.get("et8"),
-                    "MT8": row.get("mt8"),
-                    "ET10": row.get("et10"),
-                    "MT10": row.get("mt10"),
-                    "Localité": row.get("localite"),
-                    "Distane en KM": row.get("distance_km"),
-                    "Frais sans bagages Aller et retour": row.get("frais_sans_bagages"),
-                    "Nombre de kg": row.get("poids_kg"),
-                    "prix par kg": row.get("prix_par_kg"),
-                    "Frais de bagages": row.get("frais_bagages"),
-                    "Frais de relève à percevoir aller-retour": row.get("frais_releve"),
-                    "emargement": row.get("emargement", ""),
-                }
-                if "note" in row and row["note"]:
-                    export_row["Note"] = row["note"]
-                export_data.append(export_row)
-            else:
-                # Fallback for old data format
-                export_data.append(row)
-        
-        df_result = pd.DataFrame(export_data)
-        
-        # If it's the old format, rename columns as before
-        if "categorie_echelon" not in data[0]:
-            df_result.columns = [
-                "Matricule", "Nom", "Poids Bagage (kg)", 
-                "Montant Bagage (FCFA)", "Montant Transport (FCFA)", 
-                "Montant Total (FCFA)", "Note"
-            ] if "note" in df_result.columns else [
-                "Matricule", "Nom", "Poids Bagage (kg)", 
-                "Montant Bagage (FCFA)", "Montant Transport (FCFA)", 
-                "Montant Total (FCFA)"
-            ]
-
-        output = io.BytesIO()
-        with pd.ExcelWriter(output, engine='openpyxl') as writer:
-            df_result.to_excel(writer, index=False, sheet_name='Primes de Congés')
-        output.seek(0)
-        
-        return StreamingResponse(
-            output, 
-            media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            headers={"Content-Disposition": f"attachment; filename={last_batch_results['filename']}"}
-        )
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Export failed: {str(e)}")
 
 # --- DB Configuration and SQL Import ---
 

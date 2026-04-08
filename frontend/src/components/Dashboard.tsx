@@ -15,7 +15,7 @@ const containerVariants = {
 };
 
 export default function Dashboard() {
-  const [tiles, setTiles] = useState<TileData[]>(dashboardConfig);
+  const [tiles] = useState<TileData[]>(dashboardConfig);
   const [filter, setFilter] = useState('');
 
   const filteredTiles = tiles.filter(tile => 

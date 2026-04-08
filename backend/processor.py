@@ -33,8 +33,8 @@ class PDFProcessor:
         Extract text from a specific zone on a PDF page.
         Uses PyMuPDF first, fallbacks to EasyOCR if no text found.
         """
-        # Scale coordinates back to 72 DPI (from 144 DPI / 2x rendering)
-        scale = 2.0
+        # Scale coordinates (1.0 because frontend uses 1x zoom rendering)
+        scale = 1.0
         rect = fitz.Rect(
             zone_coords['x1'] / scale, 
             zone_coords['y1'] / scale, 
@@ -53,9 +53,10 @@ class PDFProcessor:
         
         return text
 
-    def process_pdf(self, input_path, output_dir):
+    def process_pdf(self, input_path, output_dir, callback=None):
         doc = fitz.open(input_path)
         output_files = []
+        total_pages = len(doc)
 
         if not os.path.exists(output_dir):
             os.makedirs(output_dir)
@@ -63,7 +64,10 @@ class PDFProcessor:
         last_mois = "Inconnu"
         last_annee = "Inconnu"
 
-        for page_num in range(len(doc)):
+        for page_num in range(total_pages):
+            if callback:
+                callback(page_num + 1, total_pages, f"Traitement de la page {page_num + 1}...")
+            
             page = doc[page_num]
             
             # Extract fields with safety checks
@@ -84,13 +88,12 @@ class PDFProcessor:
             etablissement_clean = "".join(c for c in etablissement if c.isalnum() or c == ' ').strip().replace(' ', '_')
             
             # Extract Mois and Annee for directory structure
-            # date_str is expected to be like "31/03/2026" or "Janvier 2024"
             date_parts = date_str.replace('/', ' ').split()
             
             mois = "Inconnu"
             annee = "Inconnu"
             
-            if len(date_parts) == 3:
+            if len(date_parts) >= 3:
                 # Format 31 03 2026 -> mois is second part
                 mois = date_parts[1]
                 annee = date_parts[2]
@@ -99,59 +102,66 @@ class PDFProcessor:
                 mois = date_parts[0]
                 annee = date_parts[1]
             
-            # Persistence fallback if extraction failed for this page
+            # Persistence fallback
             if mois == "Inconnu" and last_mois != "Inconnu":
                 mois = last_mois
             if annee == "Inconnu" and last_annee != "Inconnu":
                 annee = last_annee
 
-            # Update last known good values
-            if mois != "Inconnu":
-                last_mois = mois
-            if annee != "Inconnu":
-                last_annee = annee
+            if mois != "Inconnu": last_mois = mois
+            if annee != "Inconnu": last_annee = annee
             
-            # Clean for folder names
             mois = "".join(c for c in mois if c.isalnum())
             annee = "".join(c for c in annee if c.isalnum())
             
-            # Standardization: ensure 4 digit year
             if len(annee) == 2:
-                annee = "20" + annee # 26 -> 2026
+                annee = "20" + annee
             
-            # New storage structure: UD\Mois\Structure\Bulletin Paie\
-            # Structure = etablissement_clean, TypeDocument = "Bulletin Paie"
-            dynamic_path = os.path.join(output_dir, "UD", mois, etablissement_clean, "Bulletin Paie")
+            # Change UD to RJC as requested
+            dynamic_path = os.path.join(output_dir, "RJC", mois, etablissement_clean, "Bulletin Paie")
             if not os.path.exists(dynamic_path):
                 os.makedirs(dynamic_path, exist_ok=True)
 
-            # Format: Service_matricule_nom_mois_année
-            filename = f"{etablissement_clean}_{matricule_clean}_{nom_clean}_{mois}_{annee}.pdf"
+            # Fallback for empty fields to avoid invalid filenames
+            etab_tag = etablissement_clean or "E"
+            mat_tag = matricule_clean or "Inconnu"
+            nom_tag = nom_clean or "Inconnu"
+            
+            filename = f"{etab_tag}_{mat_tag}_{nom_tag}_{mois}_{annee}.pdf"
             pdf_output_path = os.path.join(dynamic_path, filename)
             
-            # Dropbox path should mirror local structure
-            dropbox_path = f"/UD/{mois}/{etablissement_clean}/Bulletin Paie/{filename}"
+            # Check for name collisions in THIS batch to avoid overwriting before sync
+            if any(f['path'] == pdf_output_path for f in output_files):
+                timestamp = datetime.now().strftime("%H%M%S_%f")[:10]
+                filename = f"{etab_tag}_{mat_tag}_{nom_tag}_{mois}_{annee}_{timestamp}.pdf"
+                pdf_output_path = os.path.join(dynamic_path, filename)
 
-            # Create a new PDF for this page
+            dropbox_path = f"/RJC/{mois}/{etablissement_clean or 'E'}/Bulletin Paie/{filename}"
+
             new_doc = fitz.open()
-            new_doc.insert_pdf(doc, from_page=page_num, to_page=page_num)
-            
-            # PDF Encryption Logic
-            password = self._get_employee_password(matricule_clean)
-            if password:
-                # Standard encryption (40 or 128 bit RC4)
-                # permissions: 4 = allow printing, etc.
-                perm = fitz.PDF_PERM_PRINT | fitz.PDF_PERM_COPY | fitz.PDF_PERM_ANNOTATE
-                new_doc.save(pdf_output_path, encryption=fitz.PDF_ENCRYPT_AES_256, owner_pw="admin", user_pw=password, permissions=perm)
-            else:
-                new_doc.save(pdf_output_path)
-            
-            new_doc.close()
+            try:
+                new_doc.insert_pdf(doc, from_page=page_num, to_page=page_num)
+                
+                password = self._get_employee_password(matricule_clean)
+                try:
+                    if password:
+                        perm = fitz.PDF_PERM_PRINT | fitz.PDF_PERM_COPY | fitz.PDF_PERM_ANNOTATE
+                        new_doc.save(pdf_output_path, encryption=fitz.PDF_ENCRYPT_AES_256, owner_pw="admin", user_pw=password, permissions=perm)
+                    else:
+                        new_doc.save(pdf_output_path)
+                except Exception as save_err:
+                    # If permission denied (file locked), try with a unique timestamp
+                    if "Permission denied" in str(save_err) or "code=2" in str(save_err):
+                        unique_id = datetime.now().strftime("%H%M%S_%f")
+                        filename = f"{etab_tag}_{mat_tag}_{nom_tag}_{mois}_{annee}_{unique_id}.pdf"
+                        pdf_output_path = os.path.join(dynamic_path, filename)
+                        new_doc.save(pdf_output_path)
+                    else:
+                        raise save_err
+            finally:
+                new_doc.close()
 
-            # Log to Database with dropbox_path
             self._log_document(filename, pdf_output_path, matricule_clean, f"{mois} {annee}", mois, annee, dropbox_path)
-            
-            # Update Employee's establishment info
             self._update_employee_structure(matricule_clean, etablissement)
 
             output_files.append({
@@ -164,6 +174,7 @@ class PDFProcessor:
                 "annee": annee,
                 "etablissement": etablissement
             })
+
 
         doc.close()
         return output_files

@@ -21,11 +21,15 @@ export const itemVariants = {
   }
 };
 
+import { useNavigate } from 'react-router-dom';
+
 export default function Tile({ data }: TileProps) {
   const Icon = data.icon;
+  const navigate = useNavigate();
   
   return (
     <motion.div
+      onClick={() => data.route && navigate(data.route)}
       variants={itemVariants}
       whileHover={{ scale: 1.05, y: -5, boxShadow: "0px 10px 30px rgba(0,0,0,0.3)" }}
       whileTap={{ scale: 0.95 }}
